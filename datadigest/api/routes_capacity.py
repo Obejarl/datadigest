@@ -31,7 +31,12 @@ def measure(db: Session, window_hours: int = 24) -> dict:
             first = earliest if first is None else min(first, earliest)
         rows = db.execute(
             select(model.queued_at, model.started_at, model.finished_at)
-            .where(model.status == Status.DONE, model.started_at.is_not(None), model.finished_at.is_not(None))
+            .where(
+                model.created_at >= since,
+                model.status == Status.DONE,
+                model.started_at.is_not(None),
+                model.finished_at.is_not(None),
+            )
             .order_by(model.created_at.desc())
             .limit(500)
         ).all()

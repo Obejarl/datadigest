@@ -13,7 +13,9 @@ from __future__ import annotations
 import logging
 import signal
 import sys
+import threading
 import time
+from contextlib import contextmanager
 
 from prometheus_client import start_http_server
 from redis import Redis
@@ -66,7 +68,8 @@ class Worker:
             jobqueue.ack(self.redis, self.queue, job)
             return True
         try:
-            handler(job.id, self.factory)
+            with self._keeping_alive(job):
+                handler(job.id, self.factory)
         except TRANSIENT_ERRORS:
             raise  # not acked: it comes back after the visibility timeout; run_forever backs off
         except Exception:
@@ -77,6 +80,27 @@ class Worker:
             return True
         jobqueue.ack(self.redis, self.queue, job)
         return True
+
+    @contextmanager
+    def _keeping_alive(self, job: jobqueue.Job):
+        """Refresh the job's timestamp while it runs, so a long job is not taken to be abandoned."""
+        done = threading.Event()
+        interval = max(0.5, self.visibility_seconds / 3)
+
+        def beat():
+            while not done.wait(interval):
+                try:
+                    jobqueue.heartbeat(self.redis, self.queue, job)
+                except TRANSIENT_ERRORS:
+                    log.warning("could not refresh %s; trying again", job.raw)
+
+        thread = threading.Thread(target=beat, name="heartbeat", daemon=True)
+        thread.start()
+        try:
+            yield
+        finally:
+            done.set()
+            thread.join()
 
     def housekeeping(self, now: float | None = None) -> tuple[list, list]:
         requeued, dead = jobqueue.requeue_stale(

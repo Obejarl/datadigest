@@ -51,7 +51,9 @@ async function initCapacity() {
     const query = new URLSearchParams();
     for (const [key, input] of Object.entries(inputs)) {
       if (useMeasured && (key === "arrival_per_min" || key === "service_seconds")) continue;
-      if (input.value !== "" && Number(input.value) > 0) query.set(key, input.value);
+      const value = Number(input.value);
+      // Costs may be zero; every other input only makes sense above zero.
+      if (input.value !== "" && (value > 0 || (value === 0 && key.includes("cost")))) query.set(key, input.value);
     }
     try { render(await api(`/api/capacity?${query}`)); } catch (err) { toast(err.message, COLORS.red); }
     if (!useMeasured) history.replaceState(null, "", `?${query}`);  // the scenario is shareable as a link

@@ -90,7 +90,7 @@ async function refreshIndex() {
   allDatasets = datasets;
   renderTable();
   renderKpis(stats);
-  if (datasets.some((d) => d.status === "queued" || d.status === "processing")) indexPoll = setTimeout(refreshIndex, POLL_MS);
+  if (datasets.some((d) => d.status === "queued" || d.status === "processing")) indexPoll = setTimeout(() => withRetry(refreshIndex, (err) => toast(err.message, COLORS.red)), POLL_MS);
 }
 
 /** Upload one file with progress (XMLHttpRequest reports upload progress, fetch does not). */

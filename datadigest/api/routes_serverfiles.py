@@ -29,8 +29,18 @@ class ServerFilesOut(BaseModel):
     files: list[ServerFileOut]
 
 
+def _may_use(identity: Identity | None, settings: Settings) -> bool:
+    """The folder belongs to the server, not to one person: in accounts mode that means administrators,
+    unless SERVER_FILES_FOR_MEMBERS says everyone may read it."""
+    return identity is None or identity.is_admin or settings.server_files_for_members
+
+
 @router.get("", response_model=ServerFilesOut)
-def list_server_files(settings: Settings = Depends(get_settings)):
+def list_server_files(
+    identity: Identity | None = Depends(current_identity), settings: Settings = Depends(get_settings)
+):
+    if not _may_use(identity, settings):
+        return ServerFilesOut(enabled=False, spark=False, files=[])
     return ServerFilesOut(
         enabled=serverfiles.root(settings) is not None,
         spark=spark_available(),
@@ -48,6 +58,8 @@ def register_server_file(
     redis: Redis | None = Depends(get_redis),
     settings: Settings = Depends(get_settings),
 ):
+    if not _may_use(identity, settings):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Only an administrator can read server files")
     try:
         path = serverfiles.resolve(name, settings)
     except serverfiles.ServerFileError as exc:

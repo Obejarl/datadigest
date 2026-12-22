@@ -25,6 +25,8 @@ class Settings(BaseSettings):
     retention_days: int = 7
     # A job still queued/processing after this long is treated as lost (crashed worker, flushed Redis).
     stuck_after_minutes: int = 15
+    # A job may wait in the queue much longer than it runs; past this it is taken to be lost.
+    stuck_queued_minutes: int = 120
     # Bundled demo files offered on the dashboard ("Try a sample").
     samples_dir: str = "samples"
     # Upper bound for one solver run; HiGHS returns its best plan so far when it is reached.
@@ -66,6 +68,8 @@ class Settings(BaseSettings):
     # The first administrator, created at startup when there are no users yet.
     admin_email: str | None = None
     admin_password: str | None = None
+    # Accounts mode: files in LARGE_DATA_DIR are for administrators only, unless this is set.
+    server_files_for_members: bool = False
 
     @field_validator(
         "access_token",

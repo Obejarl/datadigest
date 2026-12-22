@@ -25,12 +25,14 @@ import secrets
 import sys
 import time
 import uuid
+from datetime import UTC, datetime
+from functools import lru_cache
 
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from datadigest.config import Settings, get_settings
-from datadigest.models import Role, User
+from datadigest.models import RevokedSession, Role, User
 
 log = logging.getLogger(__name__)
 
@@ -89,9 +91,10 @@ def _secret(settings: Settings) -> bytes:
     return _fallback_secret
 
 
-def make_session(user_id: uuid.UUID, settings: Settings, now: float | None = None) -> str:
+def make_session(user_id: uuid.UUID, settings: Settings, now: float | None = None, version: int = 0) -> str:
     expires = int((now or time.time()) + SESSION_SECONDS)
-    payload = f"{user_id.hex}.{expires}"
+    # The random part makes every sign-in its own session, so one can be ended without the others.
+    payload = f"{user_id.hex}.{expires}.{version}.{secrets.token_hex(8)}"
     signature = hmac.new(_secret(settings), payload.encode(), hashlib.sha256).hexdigest()
     return f"{payload}.{signature}"
 
@@ -99,8 +102,8 @@ def make_session(user_id: uuid.UUID, settings: Settings, now: float | None = Non
 def read_session(value: str, settings: Settings, now: float | None = None) -> uuid.UUID | None:
     """The user id inside a session cookie, or None when it is forged, damaged or expired."""
     try:
-        user_hex, expires, signature = value.split(".")
-        payload = f"{user_hex}.{expires}"
+        payload, _, signature = value.rpartition(".")
+        user_hex, expires, _version, _nonce = payload.split(".")
         expected = hmac.new(_secret(settings), payload.encode(), hashlib.sha256).hexdigest()
         if not hmac.compare_digest(signature.encode(), expected.encode()):
             return None
@@ -109,6 +112,36 @@ def read_session(value: str, settings: Settings, now: float | None = None) -> uu
         return uuid.UUID(hex=user_hex)
     except (ValueError, AttributeError):
         return None
+
+
+def session_user(db: Session, value: str, settings: Settings) -> User | None:
+    """The user behind a session cookie, unless it was signed out or predates a password change."""
+    user_id = read_session(value, settings)
+    if user_id is None:
+        return None
+    user = db.get(User, user_id)
+    if user is None or int(value.split(".")[2]) != user.session_version:
+        return None
+    return None if db.get(RevokedSession, hash_token(value)) is not None else user
+
+
+def end_session(db: Session, value: str, settings: Settings) -> None:
+    """Sign out: the cookie stops working even if somebody kept a copy of it."""
+    if read_session(value, settings) is None:
+        return
+    db.execute(delete(RevokedSession).where(RevokedSession.expires_at < datetime.now(UTC)))
+    digest = hash_token(value)
+    if db.get(RevokedSession, digest) is None:
+        expires = datetime.fromtimestamp(int(value.split(".")[1]), UTC)
+        db.add(RevokedSession(digest=digest, expires_at=expires))
+    db.commit()
+
+
+def set_password(user: User, password: str) -> None:
+    """A new password ends every session and the API token: whoever had the old one is out."""
+    user.password_hash = hash_password(password)
+    user.session_version = (user.session_version or 0) + 1
+    user.token_hash = None
 
 
 def new_token() -> tuple[str, str]:
@@ -137,13 +170,18 @@ def create_user(db: Session, email: str, password: str, role: str = Role.MEMBER)
     return user
 
 
+@lru_cache
+def _decoy_hash() -> str:
+    return hash_password(secrets.token_urlsafe(16))
+
+
 def authenticate(db: Session, email: str, password: str) -> User | None:
     user = db.scalars(select(User).where(User.email == email.strip().lower())).first()
-    if user is None:
-        # Spend the same time as a real check, so response time does not reveal which emails exist.
-        verify_password(password, hash_password("not-a-real-account"))
+    if user is None or not user.is_active:
+        # Exactly one scrypt check either way, so response time does not reveal which accounts exist.
+        verify_password(password, _decoy_hash())
         return None
-    return user if user.is_active and verify_password(password, user.password_hash) else None
+    return user if verify_password(password, user.password_hash) else None
 
 
 def user_for_token(db: Session, token: str) -> User | None:

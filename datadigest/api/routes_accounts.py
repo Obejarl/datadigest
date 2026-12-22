@@ -3,13 +3,14 @@
 import uuid
 from datetime import UTC, datetime
 
-from fastapi import APIRouter, Depends, HTTPException, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from pydantic import BaseModel, ConfigDict, field_validator
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from datadigest import accounts
-from datadigest.api.auth import Identity, current_identity, require_admin
+from datadigest.api.auth import COOKIE, Identity, current_identity, require_admin, set_session_cookie
+from datadigest.config import Settings, get_settings
 from datadigest.db import get_db
 from datadigest.models import Dataset, Role, User
 
@@ -101,8 +102,13 @@ def revoke_token(identity: Identity | None = Depends(current_identity), db: Sess
 
 @router.post("/me/password", status_code=status.HTTP_204_NO_CONTENT)
 def change_password(
-    body: PasswordIn, identity: Identity | None = Depends(current_identity), db: Session = Depends(get_db)
+    body: PasswordIn,
+    request: Request,
+    identity: Identity | None = Depends(current_identity),
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
 ):
+    """Also signs out every other session and revokes the API token."""
     user = _me(identity, db)
     if not accounts.verify_password(body.current_password, user.password_hash):
         raise HTTPException(status.HTTP_403_FORBIDDEN, "The current password is not correct")
@@ -110,9 +116,13 @@ def change_password(
         accounts.check_password_rules(body.new_password)
     except accounts.AccountError as exc:
         raise _bad_request(exc) from exc
-    user.password_hash = accounts.hash_password(body.new_password)
+    accounts.set_password(user, body.new_password)
     db.commit()
-    return Response(status_code=status.HTTP_204_NO_CONTENT)
+    response = Response(status_code=status.HTTP_204_NO_CONTENT)
+    if request.cookies.get(COOKIE):  # keep the browser that made the change signed in
+        value = accounts.make_session(user.id, settings, version=user.session_version)
+        set_session_cookie(response, request, value)
+    return response
 
 
 # ---------------------------------------------------------------- administrators
@@ -142,8 +152,11 @@ def create_user(body: UserIn, _admin: Identity = Depends(require_admin), db: Ses
 def update_user(
     user_id: uuid.UUID,
     body: UserPatch,
+    request: Request,
+    response: Response,
     admin: Identity = Depends(require_admin),
     db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
 ):
     user = _user(db, user_id)
     # You cannot lock yourself out, so there is always at least one working administrator.
@@ -154,7 +167,10 @@ def update_user(
             accounts.check_password_rules(body.password)
         except accounts.AccountError as exc:
             raise _bad_request(exc) from exc
-        user.password_hash = accounts.hash_password(body.password)
+        accounts.set_password(user, body.password)
+        if user.id == admin.user_id and request.cookies.get(COOKIE):
+            value = accounts.make_session(user.id, settings, version=user.session_version)
+            set_session_cookie(response, request, value)
     if body.role is not None:
         user.role = body.role
     if body.is_active is not None:

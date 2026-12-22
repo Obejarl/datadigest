@@ -23,11 +23,15 @@ DATE_FORMATS = (
     "%d/%m/%Y",
     "%m/%d/%Y",
 )
+# The two readings of 03/04/2025. When both fit a column, the user is told.
+DAY_FIRST, MONTH_FIRST = "%d/%m/%Y", "%m/%d/%Y"
+MIN_DATE_SHARE = 0.9
 BOOLEAN_WORDS = {"true", "false", "yes", "no", "evet", "hayır", "hayir", "y", "n"}
 TOP_N = 10
 PREVIEW_ROWS = 20
 PREVIEW_CELL_CHARS = 120
 MAX_CORRELATION_COLUMNS = 20
+MAX_TIMELINE_PERIODS = 2_000
 
 HIGH_MISSING_PCT = 20.0
 HIGH_CORRELATION = 0.9
@@ -42,7 +46,10 @@ def _num(value: Any) -> float | int | None:
     if isinstance(value, (np.integer, int)) and not isinstance(value, bool):
         return int(value)
     value = float(value)
-    return None if math.isnan(value) or math.isinf(value) else round(value, 6)
+    if math.isnan(value) or math.isinf(value):
+        return None
+    # Six decimals, except for small numbers, which would all become 0: they keep six digits.
+    return float(f"{value:.6g}") if 0 < abs(value) < 0.01 else round(value, 6)
 
 
 def _pct(part: int, whole: int) -> float:
@@ -50,15 +57,29 @@ def _pct(part: int, whole: int) -> float:
 
 
 def _parse_dates(series: pd.Series) -> pd.Series | None:
-    """Return the series parsed as datetimes if one known format matches >= 90% of values."""
+    """The series as datetimes, using the known format that parses the most values (at least 90%).
+
+    ``attrs["ambiguous_dates"]`` is set when day-first and month-first both fit and disagree.
+    """
     values = series.dropna().astype(str).str.strip()
     if values.empty or not values.str.contains(r"\d[-./]\d", regex=True).all():
         return None
+    best_fmt, best_share, best = None, 0.0, None
     for fmt in DATE_FORMATS:
         parsed = pd.to_datetime(values, format=fmt, errors="coerce")
-        if parsed.notna().mean() >= 0.9:
-            return pd.to_datetime(series.astype("string").str.strip(), format=fmt, errors="coerce")
-    return None
+        share = parsed.notna().mean()
+        if share > best_share:
+            best_fmt, best_share, best = fmt, share, parsed
+        if best_share == 1.0:
+            break
+    if best_fmt is None or best_share < MIN_DATE_SHARE:
+        return None
+    result = pd.to_datetime(series.astype("string").str.strip(), format=best_fmt, errors="coerce")
+    if best_fmt == DAY_FIRST:
+        other = pd.to_datetime(values, format=MONTH_FIRST, errors="coerce")
+        if other.notna().mean() == best_share and not other.equals(best):
+            result.attrs["ambiguous_dates"] = True
+    return result
 
 
 def infer_kind(series: pd.Series) -> tuple[str, pd.Series]:
@@ -127,7 +148,11 @@ def _datetime_stats(s: pd.Series) -> dict[str, Any]:
         return {}
     span_days = (s.max() - s.min()).days
     freq, fmt = ("M", "%Y-%m") if span_days > 60 else ("D", "%Y-%m-%d")
-    counts = s.dt.to_period(freq).value_counts().sort_index()
+    periods = s.dt.to_period(freq)
+    counts = periods.value_counts().sort_index()
+    first, last = periods.min(), periods.max()
+    if (last - first).n < MAX_TIMELINE_PERIODS:  # show the empty months too, not just the busy ones
+        counts = counts.reindex(pd.period_range(first, last, freq=freq), fill_value=0)
     return {
         "min": s.min().isoformat(),
         "max": s.max().isoformat(),
@@ -163,7 +188,13 @@ def profile_column(name: str, raw: pd.Series) -> tuple[dict[str, Any], pd.Series
         "unique": unique,
         "unique_pct": _pct(unique, rows - missing),
     }
+    if series.attrs.get("ambiguous_dates"):
+        column["ambiguous_dates"] = True
     if kind == "numeric":
+        infinite = np.isinf(series.astype(float))
+        if infinite.any():
+            column["infinite"] = int(infinite.sum())
+            series = series.astype(float).mask(infinite)  # one inf would break every statistic
         column.update(_numeric_stats(series))
     elif kind in ("categorical", "boolean"):
         column.update(_top_values(series))
@@ -209,6 +240,14 @@ def _warnings(columns: list[dict], correlations: dict | None, duplicates: int, r
             add("constant", f"'{name}' has a single value; it carries no information", [name])
         elif c["unique"] == rows - c["missing"] and rows > 10 and _looks_like_id(c):
             add("unique_id", f"'{name}' is unique on every row; likely an identifier", [name])
+        if c.get("infinite"):
+            add("infinite", f"'{name}' has {c['infinite']} infinite values; statistics ignore them", [name])
+        if c.get("ambiguous_dates"):
+            add(
+                "ambiguous_date",
+                f"'{name}' could be day/month or month/day; it was read as day/month",
+                [name],
+            )
         if c["kind"] == "numeric":
             if c.get("skew") is not None and abs(c["skew"]) >= HIGH_SKEW:
                 add("skewed", f"'{name}' is highly skewed (skew={c['skew']:.2f})", [name])
@@ -299,6 +338,7 @@ def build_profile(table: LoadedTable, stats_rows: int | None = None) -> dict[str
 
     missing_pct = _pct(missing_cells, rows * len(columns))
     warnings = _warnings(columns, correlations, duplicates, rows)
+    warnings += [{"type": "parsing", "columns": [c], "message": m} for c, m in table.notes]
     from datadigest.core.stats import build_advanced, sample_frame  # stats imports this module's helpers
 
     kind_of = {c["name"]: c["kind"] for c in columns}

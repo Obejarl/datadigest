@@ -102,6 +102,30 @@ def _greedy(p, A, b, lb, ub, integer):
     return x
 
 
+def _why_infeasible(names, resources, A, b, lb, ub, integer) -> str:
+    """Name what blocks every plan. Fractions can be infeasible only through the minimum quantities."""
+    low = np.ceil(lb - EPS) if integer else lb
+    if integer:
+        empty = [names[i] for i in np.where(low > np.floor(ub + EPS))[0][:5]]
+        if empty:
+            return (
+                f"No whole number lies between the minimum and maximum of {', '.join(empty)}. "
+                "Widen the range or turn off whole units."
+            )
+    need = A @ low
+    short = [
+        f"{r} needs {fmt(need[k])} for the minimum quantities but has {fmt(b[k])}"
+        for k, r in enumerate(resources)
+        if need[k] > b[k] + EPS
+    ]
+    if short:
+        units = " in whole units" if integer else ""
+        return f"The minimum quantities cannot be produced{units} with the available capacity. " + "; ".join(
+            short
+        )
+    return "The limits cannot all be met at once. Lower a minimum quantity or add capacity."
+
+
 def solve(df: pd.DataFrame, params: ProductionParams, time_limit: float = 10.0) -> dict:
     check_size(len(df), "products")
     names = labels(df, params.name_column)
@@ -132,13 +156,7 @@ def solve(df: pd.DataFrame, params: ProductionParams, time_limit: float = 10.0) 
     solver = {"name": f"HiGHS ({mode})", "variables": len(p), "constraints": len(b)}
 
     if status == "infeasible":
-        need = A @ lb
-        short = [
-            f"{r} needs {fmt(need[k])} for the minimum quantities but has {fmt(b[k])}"
-            for k, r in enumerate(resources)
-            if need[k] > b[k] + EPS
-        ]
-        reason = "The minimum quantities cannot be produced with the available capacity. " + "; ".join(short)
+        reason = _why_infeasible(names, resources, A, b, lb, ub, params.integer)
         return infeasible(KIND, "max", label, reason, {**solver, "seconds": time.perf_counter() - started})
     if status == "unbounded":
         free = [names[i] for i in range(len(p)) if p[i] > 0 and not A[:, i].any() and np.isinf(ub[i])]
@@ -223,10 +241,16 @@ def solve(df: pd.DataFrame, params: ProductionParams, time_limit: float = 10.0) 
                 f"{fmt(shadow[k])} in extra {params.objective_column}."
             )
     for k in range(len(b)):
-        if not binding[k] and b[k] > EPS and 100 - pct[k] >= IDLE_PCT_WORTH_MENTIONING:
+        # A resource with a shadow price limits the plan even if whole units leave some of it over.
+        if not binding[k] and shadow[k] <= EPS and b[k] > EPS and 100 - pct[k] >= IDLE_PCT_WORTH_MENTIONING:
             insights.append(
                 f"{resources[k]} has {fmt(slack[k])} unused ({100 - pct[k]:.0f}% idle): "
                 "capacity you could reassign, sell or stop paying for."
+            )
+        elif not binding[k] and shadow[k] > EPS:
+            insights.append(
+                f"{resources[k]} limits the plan although {fmt(slack[k])} is left over: the remainder is "
+                "too small for another whole unit."
             )
     for i in np.where(~made)[0][:5]:
         if opportunity[i] > EPS:
@@ -241,6 +265,7 @@ def solve(df: pd.DataFrame, params: ProductionParams, time_limit: float = 10.0) 
         if at.get(1.5) is not None:
             extra = 0.5 * b[bottleneck]
             gain = at[1.5] - objective
+            percent = f" ({100 * gain / objective:.1f}%)" if abs(objective) > EPS else ""
             # The shadow price only holds for small changes; compare it with what +50% really brings.
             if gain < 0.5 * shadow[bottleneck] * extra:
                 tight = [
@@ -251,13 +276,13 @@ def solve(df: pd.DataFrame, params: ProductionParams, time_limit: float = 10.0) 
                 insights.append(
                     f"Adding {resources[bottleneck]} alone helps less than its shadow price suggests: "
                     "+50% capacity "
-                    f"adds only {fmt(gain)} ({100 * gain / objective:.1f}%), because "
+                    f"adds only {fmt(gain)}{percent}, because "
                     f"{', '.join(tight) or 'another limit'} run(s) out next. Expand them together."
                 )
             else:
                 insights.append(
                     f"What-if on {resources[bottleneck]}: +50% capacity raises {params.objective_column} "
-                    f"to {fmt(at[1.5])} (+{100 * gain / objective:.1f}%)."
+                    f"to {fmt(at[1.5])}{percent}."
                 )
 
     charts = [

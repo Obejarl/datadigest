@@ -37,7 +37,18 @@ class User(Base):
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
     # SHA-256 of the user's API token; the token itself is shown once and never stored.
     token_hash: Mapped[str | None] = mapped_column(String(64), unique=True, default=None)
+    # Raised when the password changes: session cookies signed with an older number stop working.
+    session_version: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class RevokedSession(Base):
+    """A signed-out session cookie (by its SHA-256), remembered until it would have expired anyway."""
+
+    __tablename__ = "revoked_sessions"
+
+    digest: Mapped[str] = mapped_column(String(64), primary_key=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
 
 class Dataset(Base):

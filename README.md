@@ -81,8 +81,12 @@ The **Data quality** section:
   [Access control](#access-control)).
 - **Friendly to first-time visitors.** One-click sample datasets, multi-file upload with
   progress, re-run and delete from the list, and keyboard access throughout.
-- **Recovers from crashes.** If a worker dies mid-job, the cleanup CronJob marks the job
-  failed after 15 minutes and the UI offers "Try again" instead of spinning forever.
+- **Recovers from crashes.** If a worker dies mid-job, the job returns to the queue; the cleanup
+  job marks anything still unfinished as failed, and the UI offers "Try again" instead of spinning
+  forever.
+- **Reads awkward CSV files.** UTF-16 ("Unicode text"), Turkish thousands and decimal separators,
+  trailing delimiters and leading zeros are handled; anything that had to be assumed (ambiguous
+  dates, thousands separators, infinite values) shows up as a warning.
 
 ## Optimize: operations research on the same files
 
@@ -254,8 +258,9 @@ contract as RQ, Celery or SQS:
 
 1. A worker takes a job with one atomic `BLMOVE` from the queue to a *processing* list.
 2. The worker acks the job only after its handler returns.
-3. If the worker crashes, the job stays in *processing*. Housekeeping moves it back to the
-   queue after `JOB_VISIBILITY_SECONDS`.
+3. A busy worker refreshes its job's timestamp. If the worker crashes, the job stays in
+   *processing* and goes silent; housekeeping moves it back to the queue after
+   `JOB_VISIBILITY_SECONDS`.
 4. After `MAX_JOB_ATTEMPTS` the job goes to a *dead-letter* list, and the dataset is marked
    failed.
 
@@ -313,8 +318,14 @@ Further users are added on the `/account` page or with
   deleting a user locks them out at once, not when the cookie expires;
 - scripts use a personal API token (`Authorization: Bearer dd_...`), created on the `/account`
   page, shown once and stored only as a hash;
-- a wrong password and an unknown email give the same answer in the same time, and both are
-  throttled (5 per minute per address);
+- a wrong password, an unknown email and a disabled account give the same answer in the same
+  time, and are throttled (5 per minute for one account from one address, 20 per minute for one
+  address; shared through Redis when there is one);
+- signing out ends that session, even for a copied cookie; changing a password ends every other
+  session and revokes the API token;
+- files in `LARGE_DATA_DIR` are for administrators only (`SERVER_FILES_FOR_MEMBERS=true` opens
+  them to members). The capacity page shows everyone the same totals over all jobs, without
+  file names or contents;
 - deleting a user deletes their datasets; an administrator cannot demote, disable or delete
   their own account, so there is always one left.
 
@@ -388,7 +399,14 @@ One Docker image runs every role:
 | everything in one process | `python -m datadigest` (migrates, then serves; SQLite, inline mode) |
 | worker | `python -m datadigest.worker` |
 | migrate | `alembic upgrade head` |
-| cleanup | `python -m datadigest.cleanup` |
+| cleanup | `python -m datadigest.cleanup` (once), `--every 900` to keep running (Compose does) |
+
+Housekeeping deletes datasets older than `RETENTION_DAYS` (7; 0 keeps them). Local inline mode never
+deletes on its own; it only marks jobs that were running when the app stopped as failed.
+
+**Behind a reverse proxy**, set `FORWARDED_ALLOW_IPS` to the proxy's address or network (uvicorn
+reads it). Otherwise every user appears to come from the proxy, shares one sign-in throttle, and the
+session cookie is not marked `Secure`.
 
 ## API
 
@@ -572,13 +590,12 @@ pushes them to `ghcr.io/obejarl/datadigest`, and creates the GitHub Release from
   saving the result but before the ack). That is harmless because the handlers are
   idempotent, but it would matter for side effects such as sending e-mails.
 - Redis keeps its data with an append-only file synced every second, so a hard crash can
-  lose about one second of new jobs. The cleanup CronJob still fails anything left
-  `processing` for `STUCK_AFTER_MINUTES`, as a last resort.
+  lose about one second of new jobs. The cleanup job still fails anything left `processing`
+  for `STUCK_AFTER_MINUTES`, or `queued` for `STUCK_QUEUED_MINUTES`, as a last resort.
 - The pandas engine loads the file into memory, so it is capped at 200k rows (`MAX_ROWS`); the
   Spark engine has no row cap.
-- A Spark job can outlast the queue's visibility timeout (`JOB_VISIBILITY_SECONDS`, 120 s by
-  default), and the queue would then hand the same file to a second worker. Raise it for workers
-  that profile big files.
+- A Spark job longer than `STUCK_AFTER_MINUTES` is shown as failed until it finishes. Raise it for
+  workers that profile big files.
 - The Spark cluster setup is a standalone cluster checked on a single-node kind cluster. A
   multi-node cluster needs ReadWriteMany storage for the shared volume, and each DataDigest
   worker keeps its executors (2 cores) for as long as it runs. On Windows, Spark cannot start
@@ -587,8 +604,7 @@ pushes them to `ghcr.io/obejarl/datadigest`, and creates the GitHub Release from
   single sign-on, and datasets cannot be shared between members. Without `AUTH_MODE` or
   `ACCESS_TOKEN`, anyone who can reach the API sees everything. Compose therefore publishes its
   ports on `127.0.0.1` only, and Grafana's `admin/admin` login and anonymous viewer are for
-  local demos. Behind a TLS-terminating proxy, run uvicorn with `--proxy-headers` so the
-  session cookie is marked `Secure`.
+  local demos.
 - Optimization models are capped at 20,000 products/items/routes and 1,500 agents or
   tasks, and each run at `OPT_TIME_LIMIT_SECONDS` (10 s). At the limit HiGHS returns its
   best plan so far and the result says so. Solvers read an uploaded file; server-side files

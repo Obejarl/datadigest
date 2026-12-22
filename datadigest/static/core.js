@@ -57,9 +57,19 @@ async function api(path, options = {}) {
   if (!res.ok) {
     let detail = res.statusText;
     try { detail = (await res.json()).detail || detail; } catch {}
-    throw new Error(detail);
+    throw Object.assign(new Error(detail), { status: res.status });
   }
   return res.status === 204 ? null : res.json();
+}
+
+/** Run a page's (re)load. A dropped connection or a server hiccup is retried with growing pauses, so
+ *  one failed request does not stop a page that is waiting for a job; other errors go to onError. */
+function withRetry(load, onError, attempt = 0) {
+  return load().catch((err) => {
+    if (err.status && err.status < 500 && err.status !== 429) return onError(err);
+    if (attempt === 0) toast("Connection lost. Trying again…", COLORS.amber);
+    setTimeout(() => withRetry(load, onError, attempt + 1), Math.min(POLL_MS * 2 ** attempt, 30000));
+  });
 }
 
 // Keyboard shortcuts must not fire while the user types in a field.

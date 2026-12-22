@@ -36,7 +36,8 @@ from datadigest.optimize.common import (
 )
 
 KIND = "assignment"
-FORBIDDEN = 1e9
+# Above this many cells the matrix heatmap makes the result too big to store and draw.
+MAX_HEATMAP_CELLS = 10_000
 
 
 class AssignmentParams(BaseModel):
@@ -48,13 +49,16 @@ class AssignmentParams(BaseModel):
 def _greedy(M: np.ndarray, allowed: np.ndarray, maximize: bool) -> list[tuple[int, int]]:
     """Rule of thumb: take the single best remaining pair, repeat."""
     order = np.argsort(-M if maximize else M, axis=None)
+    order = order[allowed.ravel()[order]]
+    agent_of, task_of = np.unravel_index(order, M.shape)
     rows, cols, pairs = set(), set(), []
-    for flat in order:
-        i, j = np.unravel_index(flat, M.shape)
-        if allowed[i, j] and i not in rows and j not in cols:
-            pairs.append((int(i), int(j)))
+    for i, j in zip(agent_of.tolist(), task_of.tolist(), strict=True):
+        if i not in rows and j not in cols:
+            pairs.append((i, j))
             rows.add(i)
             cols.add(j)
+            if len(pairs) == min(M.shape):
+                break
     return pairs
 
 
@@ -68,12 +72,16 @@ def solve(df: pd.DataFrame, params: AssignmentParams, time_limit: float = 10.0) 
     for t in tasks:
         require_column(df, t)
     M = df[tasks].apply(pd.to_numeric, errors="coerce").to_numpy(dtype=float)
-    allowed = ~np.isnan(M)
+    allowed = np.isfinite(M)
+    M = np.where(allowed, M, np.nan)
     maximize = params.sense == "max"
     word = "score" if maximize else "cost"
     started = time.perf_counter()
 
-    work = np.where(allowed, M, -FORBIDDEN if maximize else FORBIDDEN)
+    # A forbidden pair must cost more than any gain from using it, whatever the size of the numbers.
+    largest = float(np.abs(M[allowed]).max()) if allowed.any() else 0.0
+    penalty = (2 * largest + 1) * (min(M.shape) + 1)
+    work = np.where(allowed, M, -penalty if maximize else penalty)
     rows, cols = linear_sum_assignment(work, maximize=maximize)
     pairs = [(int(i), int(j)) for i, j in zip(rows, cols, strict=True) if allowed[i, j]]
     objective = float(sum(M[i, j] for i, j in pairs))
@@ -115,6 +123,11 @@ def solve(df: pd.DataFrame, params: AssignmentParams, time_limit: float = 10.0) 
             f"The biggest individual trade-off: {agents[i]} does {tasks[j]} instead of their best, "
             f"{tasks[bj]} ({fmt(M[i, j])} vs {fmt(M[i, bj])})."
         )
+    if len(pairs) < min(M.shape):
+        insights.append(
+            f"Only {len(pairs)} of a possible {min(M.shape)} pairs can be made with the allowed pairings "
+            "(empty cells are not allowed)."
+        )
     idle_agents = [agents[i] for i in range(len(agents)) if i not in assigned_agents]
     idle_tasks = [tasks[j] for j in range(len(tasks)) if j not in assigned_tasks]
     if idle_agents:
@@ -133,6 +146,9 @@ def solve(df: pd.DataFrame, params: AssignmentParams, time_limit: float = 10.0) 
         "hoverinfo": "skip",
         "showlegend": False,
     }
+    show_matrix = M.size <= MAX_HEATMAP_CELLS
+    if not show_matrix:
+        insights.append(f"The {len(agents)} × {len(tasks)} matrix is too large to draw; see the table.")
     heat = {
         "type": "heatmap",
         "z": np.where(allowed, M, None).tolist(),
@@ -140,7 +156,7 @@ def solve(df: pd.DataFrame, params: AssignmentParams, time_limit: float = 10.0) 
         "y": agents,
         "colorscale": [[0, "#1E293B"], [1, CYAN if maximize else VIOLET]],
         "reversescale": not maximize,
-        "texttemplate": "%{z}",
+        "texttemplate": "%{z}" if M.size <= 400 else "",
         "hovertemplate": "%{y} × %{x}: %{z}<extra></extra>",
     }
     charts = [
@@ -178,6 +194,8 @@ def solve(df: pd.DataFrame, params: AssignmentParams, time_limit: float = 10.0) 
             wide=True,
         ),
     ]
+    if not show_matrix:
+        charts = charts[1:]
     return envelope(
         KIND,
         status="optimal",

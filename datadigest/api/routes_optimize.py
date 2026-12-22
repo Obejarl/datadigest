@@ -15,10 +15,9 @@ from redis import Redis
 from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker, undefer
 
-from datadigest import jobqueue
 from datadigest.api.auth import Identity, current_identity, visible
 from datadigest.api.deps import get_redis
-from datadigest.api.routes_datasets import create_dataset, schedule
+from datadigest.api.routes_datasets import create_dataset, enqueue, schedule
 from datadigest.api.schemas import OptimizationOut
 from datadigest.config import Settings, get_settings
 from datadigest.core.report import render_optimization_report
@@ -55,7 +54,7 @@ def _referenced_columns(params: dict) -> set[str]:
 
 def _schedule(opt_id: uuid.UUID, background: BackgroundTasks, factory, redis, settings: Settings) -> None:
     if redis is not None:
-        jobqueue.enqueue(redis, settings.queue_name, opt_id, kind="optimization")
+        enqueue(redis, settings.queue_name, opt_id, "optimization", factory)
     else:
         background.add_task(process_optimization, opt_id, factory)
 

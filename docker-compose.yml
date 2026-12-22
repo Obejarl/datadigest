@@ -12,6 +12,9 @@ x-app: &app
     SECRET_KEY: ${SECRET_KEY:-}
     ADMIN_EMAIL: ${ADMIN_EMAIL:-}
     ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+    RETENTION_DAYS: ${RETENTION_DAYS:-7}   # datasets older than this are deleted; 0 keeps them
+    # Behind a reverse proxy, its address (or network), so client addresses and https are recognised.
+    FORWARDED_ALLOW_IPS: ${FORWARDED_ALLOW_IPS:-127.0.0.1}
 
 services:
   postgres:
@@ -70,6 +73,16 @@ services:
         condition: service_completed_successfully
       redis:
         condition: service_healthy
+
+  # Fails lost jobs and deletes datasets older than RETENTION_DAYS, every 15 minutes.
+  cleanup:
+    <<: *app
+    command: ["python", "-m", "datadigest.cleanup", "--every", "900"]
+    healthcheck:
+      disable: true
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
 
   # ---- optional monitoring:  docker compose --profile monitoring up --build ----
   # Prometheus on http://localhost:9090, Grafana on http://localhost:3000 (dashboard "DataDigest").

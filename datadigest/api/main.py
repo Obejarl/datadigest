@@ -19,6 +19,8 @@ from datadigest.api import (
     routes_serverfiles,
     routes_stats,
 )
+from datadigest.api.limits import UploadSizeLimit
+from datadigest.cleanup import fail_interrupted
 from datadigest.config import get_settings
 from datadigest.db import SessionLocal
 
@@ -32,6 +34,11 @@ log = logging.getLogger(__name__)
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     settings = get_settings()
+    if not settings.redis_url:  # inline mode: jobs of the previous run died with it
+        try:
+            fail_interrupted(SessionLocal)
+        except Exception:  # a missing table must not stop the API
+            log.exception("could not mark interrupted jobs")
     if settings.accounts_enabled:
         if not settings.secret_key:
             log.warning("SECRET_KEY is not set: sessions end when this process restarts")
@@ -63,6 +70,7 @@ app.include_router(routes_capacity.router)
 
 # Middleware added later wraps the earlier ones, so the order here is: auth (innermost, so a
 # rejected request never reaches a route), then metrics (counts the 401s too), then headers (outermost).
+app.add_middleware(UploadSizeLimit)
 app.middleware("http")(auth.require_auth)
 
 

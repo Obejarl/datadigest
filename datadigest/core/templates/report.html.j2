@@ -202,7 +202,7 @@
   {% if adv.sensitivity.columns %}
   <h3>Sensitivity to outliers</h3>
   <div class="card table-wrap" style="padding:0"><table>
-    <tr><th>Column</th><th>Outliers</th><th>Mean</th><th>Mean without</th><th>Δ mean %</th><th>Δ std %</th><th>Bootstrap 95% CI, mean</th><th>Verdict</th></tr>
+    <tr><th>Column</th><th>Outliers</th><th>Mean</th><th>Mean without</th><th title="Change in % of the mean, or of the spread when the mean is near zero">Δ mean %</th><th>Δ std %</th><th>Bootstrap 95% CI, mean</th><th>Verdict</th></tr>
     {% for r in adv.sensitivity.columns %}
     <tr><td>{{ r.name }}</td><td>{{ r.outliers_removed }}</td><td>{{ r.mean | num }}</td><td>{{ r.mean_without_outliers | num }}</td><td>{{ r.mean_shift_pct | num(1) }}</td><td>{{ r.std_shift_pct | num(1) }}</td>
         <td>{{ r.bootstrap_mean_ci[0] | num }} … {{ r.bootstrap_mean_ci[1] | num }}</td><td>{{ r.robustness }}</td></tr>

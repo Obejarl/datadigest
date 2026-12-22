@@ -15,16 +15,15 @@ In both protected modes:
 - the cookie is HttpOnly (scripts cannot read it) and SameSite=Lax, so other sites cannot make
   the browser send it with a POST or DELETE: that is what protects the state-changing calls.
   In token mode it holds an HMAC of the token, in accounts mode a signed user id with an expiry;
-- wrong credentials are throttled per client address (5 per minute) and compared in constant time.
+- wrong credentials are throttled (see throttle.py: 5 per minute for one account from one address,
+  20 per minute for one address) and compared in constant time.
 """
 
 from __future__ import annotations
 
 import hashlib
 import hmac
-import time
 import uuid
-from collections import defaultdict, deque
 from dataclasses import dataclass
 from urllib.parse import quote
 
@@ -32,22 +31,22 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse, RedirectResponse
 from pydantic import BaseModel
+from redis import Redis
 from sqlalchemy.orm import Session
 
 from datadigest import accounts
+from datadigest.api import throttle
+from datadigest.api.deps import get_redis
 from datadigest.config import Settings, get_settings
 from datadigest.db import get_db, get_session_factory
-from datadigest.models import Dataset, Role, User
+from datadigest.models import Dataset, Role
 
 COOKIE = "dd_session"
 COOKIE_MAX_AGE = accounts.SESSION_SECONDS
 OPEN_PATHS = {"/healthz", "/readyz", "/metrics", "/login", "/api/login", "/api/logout", "/api/auth/status"}
 OPEN_PREFIXES = ("/static/",)
-MAX_FAILURES = 5
-WINDOW_SECONDS = 60.0
 
 router = APIRouter(tags=["auth"])
-_failures: dict[str, deque[float]] = defaultdict(deque)
 
 
 @dataclass(frozen=True)
@@ -100,8 +99,7 @@ def identify(request: Request, settings: Settings) -> Identity | None:
         if bearer is not None:
             user = accounts.user_for_token(db, bearer)
         else:
-            user_id = accounts.read_session(request.cookies.get(COOKIE, ""), settings)
-            user = db.get(User, user_id) if user_id is not None else None
+            user = accounts.session_user(db, request.cookies.get(COOKIE, ""), settings)
         if user is None or not user.is_active:
             return None
         return Identity(user.id, user.email, user.role)
@@ -150,7 +148,8 @@ async def require_auth(request: Request, call_next):
         return JSONResponse(
             {"detail": "Authentication required"}, status_code=401, headers={"WWW-Authenticate": "Bearer"}
         )
-    return RedirectResponse(f"/login?next={quote(path)}", status_code=303)
+    target = f"{path}?{request.url.query}" if request.url.query else path
+    return RedirectResponse(f"/login?next={quote(target)}", status_code=303)
 
 
 class LoginIn(BaseModel):
@@ -171,7 +170,7 @@ def auth_status(request: Request, settings: Settings = Depends(get_settings)):
     return {"required": bool(token), "authenticated": authenticated, "mode": how, "user": None}
 
 
-def _set_cookie(response: Response, request: Request, value: str) -> None:
+def set_session_cookie(response: Response, request: Request, value: str) -> None:
     response.set_cookie(
         COOKIE,
         value,
@@ -189,39 +188,44 @@ def login(
     request: Request,
     response: Response,
     db: Session = Depends(get_db),
+    redis: Redis | None = Depends(get_redis),
     settings: Settings = Depends(get_settings),
 ):
     how = mode(settings)
     if how == "off":
         return {"required": False, "authenticated": True}
     client = request.client.host if request.client else "unknown"
-    now = time.monotonic()
-    recent = _failures[client]
-    while recent and now - recent[0] > WINDOW_SECONDS:
-        recent.popleft()
-    if len(recent) >= MAX_FAILURES:
+    account = (body.email or "") if how == "accounts" else ""
+    if throttle.blocked(redis, client, account):
         return JSONResponse(
             {"detail": "Too many attempts. Wait a minute and try again."},
             status_code=429,
-            headers={"Retry-After": str(int(WINDOW_SECONDS))},
+            headers={"Retry-After": str(int(throttle.WINDOW_SECONDS))},
         )
     if how == "accounts":
-        user = accounts.authenticate(db, body.email or "", body.password or "")
+        user = accounts.authenticate(db, account, body.password or "")
         if user is None:
-            recent.append(now)
+            throttle.record_failure(redis, client, account)
             return JSONResponse({"detail": "That email and password do not match."}, status_code=401)
-        value = accounts.make_session(user.id, settings)
+        value = accounts.make_session(user.id, settings, version=user.session_version)
     else:
         if not hmac.compare_digest((body.token or "").encode(), settings.access_token.encode()):
-            recent.append(now)
+            throttle.record_failure(redis, client, account)
             return JSONResponse({"detail": "That token is not correct."}, status_code=401)
         value = session_value(settings.access_token)
-    recent.clear()
-    _set_cookie(response, request, value)
+    throttle.record_success(redis, client, account)
+    set_session_cookie(response, request, value)
     return {"required": True, "authenticated": True}
 
 
 @router.post("/api/logout")
-def logout(response: Response):
+def logout(
+    request: Request,
+    response: Response,
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+):
+    if mode(settings) == "accounts":
+        accounts.end_session(db, request.cookies.get(COOKIE, ""), settings)
     response.delete_cookie(COOKIE, path="/")
     return {"authenticated": False}

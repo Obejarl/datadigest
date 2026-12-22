@@ -32,12 +32,13 @@ function selectField(label, names, value, hint, { optional = false } = {}) {
   if (optional) select.append(el("option", { value: "", text: "— none —" }));
   for (const n of names) select.append(el("option", { value: n, text: n }));
   select.value = value ?? (optional ? "" : names[0] ?? "");
-  return { node: field(label, select, hint), get: () => select.value || null, set: (v) => { select.value = v ?? ""; }, el: select };
+  return { node: field(label, select, hint), get: () => select.value || null, set: (v) => { select.value = v ?? ""; }, el: select,
+    ...(optional ? { blank: null } : {}) };
 }
 
 function numberField(label, value, hint, attrs = {}) {
   const input = el("input", { type: "number", value: value ?? "", ...attrs });
-  return { node: field(label, input, hint), get: () => (input.value === "" ? null : Number(input.value)), set: (v) => { input.value = v ?? ""; } };
+  return { node: field(label, input, hint), get: () => (input.value === "" ? null : Number(input.value)), set: (v) => { input.value = v ?? ""; }, blank: null };
 }
 
 function textField(label, value, hint) {
@@ -48,7 +49,7 @@ function textField(label, value, hint) {
 function checkField(label, checked, hint) {
   const box = el("input", { type: "checkbox" });
   box.checked = checked;
-  return { node: field("", el("span", { class: "check" }, box, label), hint), get: () => box.checked, set: (v) => { box.checked = !!v; } };
+  return { node: field("", el("span", { class: "check" }, box, label), hint), get: () => box.checked, set: (v) => { box.checked = !!v; }, blank: false };
 }
 
 /** Pick numeric columns as constrained resources/budgets, each with a capacity. */
@@ -65,7 +66,11 @@ function capacityField(label, columns, estimate, isDefault, hint) {
   });
   return {
     node: field(label, list, hint, true),
-    get: () => items.filter((i) => i.box.checked).map((i) => ({ column: i.name, capacity: Number(i.cap.value) })),
+    get: () => items.filter((i) => i.box.checked).map((i) => {
+      // An empty box must not silently mean "zero capacity".
+      if (i.cap.value === "") throw new Error(`Enter a number for “${i.name}” or untick it.`);
+      return { column: i.name, capacity: Number(i.cap.value) };
+    }),
     set: (chosen) => {
       const byName = new Map((chosen || []).map((r) => [r.column, r.capacity]));
       for (const i of items) {
@@ -185,7 +190,13 @@ function form(fields) {
   return {
     nodes: Object.values(fields).map((f) => f.node),
     collect: () => Object.fromEntries(Object.entries(fields).map(([k, f]) => [k, f.get()]).filter(([, v]) => v !== null && v !== "")),
-    apply: (params) => { for (const [k, v] of Object.entries(params)) if (fields[k] && fields[k].set) fields[k].set(v); },
+    // exact: restoring an earlier run, so optional inputs it did not have are cleared, not guessed.
+    apply: (params, { exact = false } = {}) => {
+      for (const [k, f] of Object.entries(fields)) {
+        if (params[k] !== undefined) f.set(params[k]);
+        else if (exact && "blank" in f) f.set(f.blank);
+      }
+    },
   };
 }
 
@@ -228,7 +239,7 @@ async function rebuildForm() {
     const spec = currentKinds && currentKinds.get(currentKind);
     const filename = document.getElementById("config-dataset").selectedOptions[0]?.textContent.split(" · ")[0];
     if (spec && filename === spec.sample) currentForm.apply(spec.example);  // known-good inputs for the demo file
-    if (pendingPrefill) { currentForm.apply(pendingPrefill); pendingPrefill = null; }
+    if (pendingPrefill) { currentForm.apply(pendingPrefill, { exact: true }); pendingPrefill = null; }
     box.replaceChildren(...currentForm.nodes);
   } catch (err) {
     box.replaceChildren(el("p", { class: "muted", text: `Could not read the columns: ${err.message}` }));
@@ -295,7 +306,7 @@ async function refreshRuns(kinds) {
       el("td", { class: "muted", text: fmtAgo(o.created_at) }),
       el("td", {}, el("div", { class: "row-actions" }, del)));
   }));
-  if (runs.some((o) => o.status === "queued" || o.status === "processing")) runsPoll = setTimeout(() => refreshRuns(kinds), POLL_MS);
+  if (runs.some((o) => o.status === "queued" || o.status === "processing")) runsPoll = setTimeout(() => withRetry(() => refreshRuns(kinds), (err) => toast(err.message, COLORS.red)), POLL_MS);
 }
 
 async function initOptimize() {
@@ -382,7 +393,7 @@ async function loadOptimization(id, kinds) {
     });
     document.getElementById("stepper").replaceChildren(...parts);
     document.getElementById("pending-note").textContent = kind ? `Method: ${kind.method}. This page updates by itself.` : "";
-    setTimeout(() => loadOptimization(id, kinds), POLL_MS);
+    setTimeout(() => withRetry(() => loadOptimization(id, kinds), (err) => toast(err.message, COLORS.red)), POLL_MS);
     return;
   }
   if (o.status === "failed") {

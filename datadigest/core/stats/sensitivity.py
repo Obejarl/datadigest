@@ -18,8 +18,10 @@ def _iqr_mask(x: pd.Series) -> pd.Series:
     return (x < q1 - 1.5 * iqr) | (x > q3 + 1.5 * iqr) if iqr > 0 else pd.Series(False, index=x.index)
 
 
-def _pct_change(before: float, after: float) -> float | None:
-    return _num(100.0 * (after - before) / abs(before)) if before else None
+def _pct_change(before: float, after: float, spread: float = 0.0) -> float | None:
+    """The change in percent of the value, or of the column's spread when the value is near zero."""
+    scale = max(abs(before), spread)
+    return _num(100.0 * (after - before) / scale) if scale else None
 
 
 def _sensitivity(frame: pd.DataFrame, numeric: list[str], pairs: list[dict[str, Any]]) -> dict[str, Any]:
@@ -40,9 +42,12 @@ def _sensitivity(frame: pd.DataFrame, numeric: list[str], pairs: list[dict[str, 
         resampled = sample[idx]
         means, medians = resampled.mean(axis=1), np.median(resampled, axis=1)
         winsor = stats.mstats.winsorize(x.to_numpy(), limits=(0.05, 0.05))
-        mean_shift = _pct_change(float(x.mean()), float(clean.mean())) if len(clean) >= 2 else None
+        spread = float(clean.std()) if len(clean) >= 2 else 0.0
+        mean_shift = _pct_change(float(x.mean()), float(clean.mean()), spread) if len(clean) >= 2 else None
         std_shift = _pct_change(float(x.std()), float(clean.std())) if len(clean) >= 2 else None
-        median_shift = _pct_change(float(x.median()), float(clean.median())) if len(clean) >= 2 else None
+        median_shift = (
+            _pct_change(float(x.median()), float(clean.median()), spread) if len(clean) >= 2 else None
+        )
         worst = max(abs(v) for v in (mean_shift, std_shift) if v is not None) if mean_shift is not None else 0
         columns.append(
             {

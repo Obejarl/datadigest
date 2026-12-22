@@ -9,6 +9,9 @@ const WARNING_STYLE = {
   skewed: { c: COLORS.violet, icon: "info", label: "skewed" },
   high_correlation: { c: COLORS.cyan, icon: "info", label: "correlation" },
   unique_id: { c: COLORS.cyan, icon: "info", label: "identifier" },
+  infinite: { c: COLORS.amber, icon: "alert", label: "infinite values" },
+  ambiguous_date: { c: COLORS.amber, icon: "alert", label: "ambiguous dates" },
+  parsing: { c: COLORS.cyan, icon: "info", label: "how it was read" },
 };
 
 let showTab = () => {};
@@ -321,7 +324,7 @@ async function loadDataset(id, mode) {
   if (pending) {
     document.getElementById("actions").hidden = true;
     renderPending(dataset, mode);
-    setTimeout(() => loadDataset(id, mode), POLL_MS);
+    setTimeout(() => showDataset(id, mode), POLL_MS);
     return;
   }
   document.getElementById("actions").hidden = false;
@@ -352,6 +355,15 @@ async function loadDataset(id, mode) {
   renderStats(profile);
 }
 
+function datasetError(err) {
+  document.getElementById("title").textContent = "Dataset not found";
+  document.getElementById("crumb").textContent = "not found";
+  document.getElementById("tiles").replaceChildren();
+  toast(err.message, COLORS.red);
+}
+
+const showDataset = (id, mode) => withRetry(() => loadDataset(id, mode), datasetError);
+
 function initDataset() {
   const id = location.pathname.split("/").filter(Boolean).pop();
   let mode = null;
@@ -362,7 +374,7 @@ function initDataset() {
     try {
       await rerun(id);
       toast("Analysis started again");
-      loadDataset(id, mode);
+      showDataset(id, mode);
     } catch (err) { toast(err.message, COLORS.red); }
   };
   document.getElementById("rerun").addEventListener("click", startRerun);
@@ -379,13 +391,8 @@ function initDataset() {
   });
 
   refreshStatus()
-    .then((stats) => { mode = stats && stats.mode; return loadDataset(id, mode); })
-    .catch((err) => {
-      document.getElementById("title").textContent = "Dataset not found";
-      document.getElementById("crumb").textContent = "not found";
-      document.getElementById("tiles").replaceChildren();
-      toast(err.message, COLORS.red);
-    });
+    .then((stats) => { mode = stats && stats.mode; return showDataset(id, mode); })
+    .catch(datasetError);
   setInterval(refreshStatus, STATUS_MS);
 }
 

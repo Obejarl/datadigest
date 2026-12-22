@@ -2,8 +2,9 @@ import re
 import uuid
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Response, UploadFile, status
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse
-from redis import Redis
+from redis import Redis, RedisError
 from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker, undefer
 
@@ -15,7 +16,7 @@ from datadigest.config import Settings, get_settings
 from datadigest.core.charts import build_charts
 from datadigest.core.report import render_report
 from datadigest.db import get_db, get_session_factory
-from datadigest.jobs import process_dataset
+from datadigest.jobs import mark_failed, process_dataset
 from datadigest.models import Dataset, DatasetFile, Status, utcnow
 
 router = APIRouter(prefix="/api/datasets", tags=["datasets"])
@@ -53,10 +54,22 @@ def _profile_or_409(dataset: Dataset) -> dict:
     return dataset.profile
 
 
+QUEUE_DOWN = "The job queue is unavailable. Try again in a moment."
+
+
+def enqueue(redis: Redis, queue: str, job_id: uuid.UUID, kind: str, factory) -> None:
+    """Queue a job; if Redis cannot take it, record the failure instead of leaving it "queued"."""
+    try:
+        jobqueue.enqueue(redis, queue, job_id, kind=kind)
+    except RedisError as exc:
+        mark_failed(kind, job_id, factory, QUEUE_DOWN)
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, QUEUE_DOWN) from exc
+
+
 def schedule(dataset_id: uuid.UUID, background: BackgroundTasks, factory, redis, settings: Settings) -> None:
     """202 Accepted: the work happens after the response, the client polls GET /{id}."""
     if redis is not None:
-        jobqueue.enqueue(redis, settings.queue_name, dataset_id)
+        enqueue(redis, settings.queue_name, dataset_id, "dataset", factory)
     else:
         background.add_task(process_dataset, dataset_id, factory)
 
@@ -91,8 +104,9 @@ async def upload_dataset(
     if not content.strip():
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "File is empty")
 
-    dataset = create_dataset(db, filename, content, identity)
-    schedule(dataset.id, background, factory, redis, settings)
+    # Both calls block, and this is the one route that runs on the event loop.
+    dataset = await run_in_threadpool(create_dataset, db, filename, content, identity)
+    await run_in_threadpool(schedule, dataset.id, background, factory, redis, settings)
     return dataset
 
 

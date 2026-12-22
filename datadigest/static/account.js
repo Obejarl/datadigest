@@ -54,7 +54,9 @@ function initPassword() {
         new_password: document.getElementById("new-password").value,
       });
       form.reset();
-      toast("Password changed", COLORS.green);
+      toast("Password changed. Other sessions and the API token no longer work.", COLORS.green);
+      document.getElementById("token-box").hidden = true;
+      await loadMe();
     } catch (err) { error.textContent = err.message; error.hidden = false; }
   });
 }

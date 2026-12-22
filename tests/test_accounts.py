@@ -6,7 +6,7 @@ import uuid
 import pytest
 
 from datadigest import accounts
-from datadigest.api import auth
+from datadigest.api import throttle
 from datadigest.config import Settings, get_settings
 from datadigest.models import Dataset, Role, User
 from tests.conftest import upload
@@ -22,13 +22,13 @@ def site(client, factory, monkeypatch):
     """The app in accounts mode with one administrator and two members."""
     monkeypatch.setattr(get_settings(), "auth_mode", "accounts")
     monkeypatch.setattr(get_settings(), "secret_key", "test-secret")
-    auth._failures.clear()
+    throttle.reset()
     with factory() as db:
         accounts.create_user(db, *ADMIN, Role.ADMIN)
         accounts.create_user(db, *ANN)
         accounts.create_user(db, *BOB)
     yield client
-    auth._failures.clear()
+    throttle.reset()
 
 
 def sign_in(client, who):
@@ -74,10 +74,16 @@ def test_wrong_password_and_unknown_email_look_the_same_and_are_throttled(site):
     unknown = site.post("/api/login", json={"email": "nobody@example.org", "password": "nope"})
     assert wrong.status_code == unknown.status_code == 401
     assert wrong.json() == unknown.json()
-    for _ in range(3):
+    for _ in range(4):
         site.post("/api/login", json={"email": ANN[0], "password": "nope"})
     blocked = site.post("/api/login", json={"email": ANN[0], "password": ANN[1]})  # even the right one
     assert blocked.status_code == 429
+
+
+def test_one_address_cannot_spray_many_accounts(site):
+    for i in range(throttle.MAX_FAILURES_PER_CLIENT):
+        site.post("/api/login", json={"email": f"user{i}@example.org", "password": "nope"})
+    assert site.post("/api/login", json={"email": ANN[0], "password": ANN[1]}).status_code == 429
 
 
 def test_sessions_cannot_be_forged_or_outlive_their_expiry(factory):
@@ -305,3 +311,58 @@ def test_optimization_runs_follow_their_dataset(site):
 
     assert [o["id"] for o in sign_in(site, ADMIN).get("/api/optimizations").json()] == [ann_run["id"]]
     assert [o["id"] for o in sign_in(site, ANN).get("/api/optimizations").json()] == [ann_run["id"]]
+
+
+# --- sessions, throttling and shared data ------------------------------------
+
+
+def test_signing_in_to_your_own_account_does_not_reset_the_throttle_for_another(site):
+    for _ in range(4):
+        site.post("/api/login", json={"email": ANN[0], "password": "nope"})
+    assert site.post("/api/login", json={"email": BOB[0], "password": BOB[1]}).status_code == 200
+    site.post("/api/login", json={"email": ANN[0], "password": "nope"})
+    assert site.post("/api/login", json={"email": ANN[0], "password": "nope"}).status_code == 429
+
+
+def test_a_copied_cookie_stops_working_after_sign_out(site):
+    stolen = sign_in(site, ANN).cookies.get("dd_session")
+    other = sign_in(site, ANN).cookies.get("dd_session")
+    site.cookies.clear()
+    site.cookies.set("dd_session", stolen)
+    site.post("/api/logout")
+    site.cookies.clear()
+    site.cookies.set("dd_session", stolen)
+    assert site.get("/api/datasets").status_code == 401
+    site.cookies.clear()
+    site.cookies.set("dd_session", other)
+    assert site.get("/api/datasets").status_code == 200  # only that one session ended
+
+
+def test_changing_the_password_ends_other_sessions_and_the_token(site):
+    headers = token_of(site, ANN)
+    old = sign_in(site, ANN).cookies.get("dd_session")
+    sign_in(site, ANN)
+    changed = site.post(
+        "/api/me/password", json={"current_password": ANN[1], "new_password": "another-password-1"}
+    )
+    assert changed.status_code == 204
+    assert site.get("/api/datasets").status_code == 200  # this browser stays signed in
+    site.cookies.clear()
+    assert site.get("/api/datasets", headers=headers).status_code == 401
+    site.cookies.set("dd_session", old)
+    assert site.get("/api/datasets").status_code == 401
+
+
+def test_server_files_are_for_administrators(site, tmp_path, monkeypatch):
+    (tmp_path / "secret.csv").write_text("a\n1\n", encoding="utf-8")
+    monkeypatch.setattr(get_settings(), "large_data_dir", str(tmp_path))
+    sign_in(site, ANN)
+    assert site.get("/api/server-files").json()["files"] == []
+    assert site.post("/api/server-files/secret.csv").status_code == 403
+    monkeypatch.setattr(get_settings(), "server_files_for_members", True)
+    assert [f["name"] for f in site.get("/api/server-files").json()["files"]] == ["secret.csv"]
+
+
+def test_sign_in_redirect_keeps_the_query(site):
+    target = site.get("/optimize?kind=transport", follow_redirects=False).headers["location"]
+    assert target == "/login?next=/optimize%3Fkind%3Dtransport"

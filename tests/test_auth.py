@@ -2,7 +2,7 @@
 
 import pytest
 
-from datadigest.api import auth
+from datadigest.api import throttle
 from datadigest.config import Settings, get_settings
 from tests.conftest import upload
 
@@ -12,9 +12,9 @@ TOKEN = "correct-horse-battery-staple"
 @pytest.fixture
 def secured(client, monkeypatch):
     monkeypatch.setattr(get_settings(), "access_token", TOKEN)
-    auth._failures.clear()
+    throttle.reset()
     yield client
-    auth._failures.clear()
+    throttle.reset()
 
 
 def test_off_by_default_everything_is_open(client):
@@ -92,7 +92,7 @@ def test_a_stale_or_forged_cookie_does_not_work(secured):
 
 
 def test_repeated_wrong_tokens_are_throttled_even_for_the_right_one(secured):
-    for _ in range(auth.MAX_FAILURES):
+    for _ in range(throttle.MAX_FAILURES):
         assert secured.post("/api/login", json={"token": "nope"}).status_code == 401
     r = secured.post("/api/login", json={"token": TOKEN})
     assert r.status_code == 429 and r.headers["retry-after"] == "60"

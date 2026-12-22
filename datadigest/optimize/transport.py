@@ -18,6 +18,7 @@ import numpy as np
 import pandas as pd
 from pydantic import BaseModel, Field
 from scipy.optimize import linprog
+from scipy.sparse import csr_matrix
 
 from datadigest.optimize.common import (
     AMBER,
@@ -42,6 +43,9 @@ from datadigest.optimize.common import (
 )
 
 KIND = "transport"
+# Bigger charts than these make the result too heavy to store and unreadable anyway.
+MAX_HEATMAP_CELLS = 10_000
+MAX_SANKEY_FLOWS = 300
 
 
 class TransportParams(BaseModel):
@@ -123,10 +127,17 @@ def solve(df: pd.DataFrame, params: TransportParams, time_limit: float = 10.0) -
         )
 
     c = np.array([cost[i, j] for i, j in routes])
-    A = np.zeros((m + n, len(routes)))
-    for k, (i, j) in enumerate(routes):
-        A[i, k] = 1.0  # supply row:  sum_j x_ij <= s_i
-        A[m + j, k] = -1.0  # demand row: -sum_i x_ij <= -d_j
+    # Sparse: each route has two non-zeros, and a dense matrix for 10,000 sources would need gigabytes.
+    k_routes = np.arange(len(routes))
+    from_i = np.array([i for i, _ in routes], dtype=int)
+    to_j = np.array([j for _, j in routes], dtype=int)
+    A = csr_matrix(
+        (
+            np.concatenate([np.ones(len(routes)), -np.ones(len(routes))]),
+            (np.concatenate([from_i, m + to_j]), np.concatenate([k_routes, k_routes])),
+        ),
+        shape=(m + n, len(routes)),
+    )  # supply rows: sum_j x_ij <= s_i; demand rows: -sum_i x_ij <= -d_j
     b = np.concatenate([supply, -demand])
     res = linprog(c, A_ub=A, b_ub=b, bounds=(0, None), method="highs", options={"time_limit": time_limit})
     status = STATUS.get(res.status, "error")
@@ -192,20 +203,27 @@ def solve(df: pd.DataFrame, params: TransportParams, time_limit: float = 10.0) -
         f"at {fmt(objective / units if units else 0)} per unit on average."
     )
 
-    node_labels = sources + dests
+    drawn = flows[:MAX_SANKEY_FLOWS]  # flows are sorted, so these are the largest
+    used_sources = list(dict.fromkeys(f[0] for f in drawn))
+    used_dests = list(dict.fromkeys(f[1] for f in drawn))
+    source_at = {s: i for i, s in enumerate(used_sources)}
+    dest_at = {d: len(used_sources) + j for j, d in enumerate(used_dests)}
+    node_labels = used_sources + used_dests
+    if len(flows) > len(drawn):
+        insights.append(f"The flow chart shows the {len(drawn)} largest of {len(flows)} routes used.")
     sankey = {
         "type": "sankey",
         "node": {
             "label": node_labels,
             "pad": 18,
             "thickness": 16,
-            "color": [CYAN] * m + [VIOLET] * n,
+            "color": [CYAN] * len(used_sources) + [VIOLET] * len(used_dests),
             "line": {"width": 0},
         },
         "link": {
-            "source": [sources.index(f[0]) for f in flows],
-            "target": [m + dests.index(f[1]) for f in flows],
-            "value": [f[2] for f in flows],
+            "source": [source_at[f[0]] for f in drawn],
+            "target": [dest_at[f[1]] for f in drawn],
+            "value": [f[2] for f in drawn],
             "color": "rgba(34,211,238,0.28)",
             "hovertemplate": "%{source.label} → %{target.label}: %{value:,.0f}<extra></extra>",
         },
@@ -219,7 +237,7 @@ def solve(df: pd.DataFrame, params: TransportParams, time_limit: float = 10.0) -
             "flows",
             "Shipments (width = units)",
             [sankey],
-            {"height": max(320, 40 * max(m, n) + 80)},
+            {"height": max(320, 40 * max(len(used_sources), len(used_dests)) + 80)},
             wide=True,
         ),
         utilisation_chart("supply", "Supply used per source", sources, util.tolist(), full.tolist()),
@@ -255,6 +273,8 @@ def solve(df: pd.DataFrame, params: TransportParams, time_limit: float = 10.0) -
             {"yaxis": {"autorange": "reversed"}, "margin": {"l": 100, "r": 20, "t": 10, "b": 60}},
         ),
     ]
+    if m * n > MAX_HEATMAP_CELLS:
+        charts = [c for c in charts if c["id"] != "matrix"]
     return envelope(
         KIND,
         status=status,

@@ -2,14 +2,16 @@
 
     <queue>             pending jobs: LPUSH adds on the left, workers take from the right (FIFO)
     <queue>:processing  jobs a worker has taken but not finished
-    <queue>:taken       hash job -> unix time it was taken
+    <queue>:taken       hash job -> unix time it was taken, refreshed while the worker is busy
+    <queue>:owner       hash job -> which take of it is current (only that one may ack)
     <queue>:attempts    hash job -> how many times it has been taken
     <queue>:dead        jobs that were taken max_attempts times and never finished
 
 Taking a job is one atomic BLMOVE from the queue to the processing list, so a job is
 never in neither place. When the handler returns, the worker acks it (removes it from
 processing). If the worker dies first, the job stays in processing; requeue_stale()
-moves it back to the queue once it has been out longer than the visibility timeout.
+moves it back to the queue once it has been silent longer than the visibility timeout.
+A busy worker calls heartbeat(), so a long job is not handed to a second worker.
 
 That makes delivery *at least once*: a job can run twice (say the worker finished but
 died before the ack). Handlers must be idempotent, and ours are: profiling or solving
@@ -18,6 +20,7 @@ again simply overwrites the previous result. RQ, Celery and SQS work the same wa
 
 from __future__ import annotations
 
+import logging
 import time
 import uuid
 from typing import NamedTuple
@@ -29,6 +32,8 @@ from redis import Redis
 # worker saw a timeout instead of "no job" and backed off for up to 30 s before looking again.
 BLOCK_SECONDS = 5
 SOCKET_TIMEOUT_SECONDS = BLOCK_SECONDS + 10
+
+log = logging.getLogger(__name__)
 
 
 def connect(url: str) -> Redis:
@@ -42,6 +47,11 @@ class Job(NamedTuple):
     id: uuid.UUID
     raw: str = ""  # the queue entry, needed to ack it
     attempts: int = 1
+    token: str = ""  # identifies this take of the job
+
+
+def _owners(queue: str) -> str:
+    return f"{queue}:owner"
 
 
 def _keys(queue: str) -> tuple[str, str, str, str]:
@@ -63,20 +73,52 @@ def dequeue(redis: Redis, queue: str, timeout: int = BLOCK_SECONDS, now: float |
     raw = redis.blmove(queue, processing, timeout, "RIGHT", "LEFT")
     if raw is None:
         return None
+    token = uuid.uuid4().hex
     pipe = redis.pipeline()
     pipe.hset(taken, raw, now if now is not None else time.time())
     pipe.hincrby(attempts, raw, 1)
-    _, tries = pipe.execute()
-    return parse(raw, int(tries))
+    pipe.hset(_owners(queue), raw, token)
+    _, tries, _ = pipe.execute()
+    try:
+        return parse(raw, int(tries))._replace(token=token)
+    except ValueError:
+        _bury(redis, queue, raw)  # not a job at all: retrying cannot help
+        return None
+
+
+def _bury(redis: Redis, queue: str, raw: str) -> None:
+    processing, taken, attempts, dead = _keys(queue)
+    log.error("moving unreadable queue entry %r to %s", raw, dead)
+    pipe = redis.pipeline()
+    pipe.lrem(processing, 1, raw)
+    pipe.hdel(taken, raw)
+    pipe.hdel(attempts, raw)
+    pipe.hdel(_owners(queue), raw)
+    pipe.lpush(dead, raw)
+    pipe.execute()
+
+
+def _is_current(redis: Redis, queue: str, job: Job) -> bool:
+    owner = redis.hget(_owners(queue), job.raw)
+    return owner is None or not job.token or owner == job.token
+
+
+def heartbeat(redis: Redis, queue: str, job: Job, now: float | None = None) -> None:
+    """Say the job is still being worked on."""
+    if _is_current(redis, queue, job):
+        redis.hset(_keys(queue)[1], job.raw, now if now is not None else time.time())
 
 
 def ack(redis: Redis, queue: str, job: Job) -> None:
     """The job is finished (successfully or with a recorded error): forget it."""
+    if not _is_current(redis, queue, job):
+        return  # it was given to another worker meanwhile: that take is not ours to remove
     processing, taken, attempts, _ = _keys(queue)
     pipe = redis.pipeline()
     pipe.lrem(processing, 1, job.raw)
     pipe.hdel(taken, job.raw)
     pipe.hdel(attempts, job.raw)
+    pipe.hdel(_owners(queue), job.raw)
     pipe.execute()
 
 
@@ -90,6 +132,9 @@ def requeue_stale(
     processing, taken, attempts, dead = _keys(queue)
     now = now if now is not None else time.time()
     requeued, buried = [], []
+    # A worker that died between taking a job and noting the time left no timestamp: start one now.
+    for raw in redis.lrange(processing, 0, -1):
+        redis.hsetnx(taken, raw, now)
     for raw, since in redis.hgetall(taken).items():
         if now - float(since) <= visibility_seconds:
             continue
@@ -98,13 +143,19 @@ def requeue_stale(
             continue
         redis.hdel(taken, raw)
         tries = int(redis.hget(attempts, raw) or 0)
+        try:
+            job = parse(raw, tries)
+        except ValueError:
+            _bury(redis, queue, raw)
+            continue
         if tries >= max_attempts:
             redis.hdel(attempts, raw)
+            redis.hdel(_owners(queue), raw)
             redis.lpush(dead, raw)
-            buried.append(parse(raw, tries))
+            buried.append(job)
         else:
             redis.rpush(queue, raw)  # right end: it is taken next, it has waited long enough
-            requeued.append(parse(raw, tries))
+            requeued.append(job)
     return requeued, buried
 
 

@@ -29,9 +29,10 @@ from typing import Any
 import numpy as np
 
 from datadigest.config import Settings, get_settings
+from datadigest.core import loader
 from datadigest.core import profile as shared
 from datadigest.core import stats as advanced
-from datadigest.core.loader import _DECIMAL_COMMA, LoadError, decode, detect_delimiter
+from datadigest.core.loader import LoadError, decode, detect_delimiter, unique_names
 
 SAMPLE_BYTES = 256 * 1024
 EXACT_QUANTILE_ROWS = 5_000_000
@@ -45,7 +46,7 @@ NA_TOKENS = [
 ]  # fmt: skip
 # pandas only gives a column the bool dtype for these spellings, and only without missing values.
 PANDAS_BOOLEANS = ("True", "TRUE", "true", "False", "FALSE", "false")
-NUMBER = r"^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$"
+NUMBER = r"^[+-]?((\d+\.?\d*|\.\d+)([eE][+-]?\d+)?|(?i:inf|infinity))$"
 INTEGER = r"^[+-]?\d+$"
 DATE_LIKE = r"\d[-./]\d"
 # The same formats as profile.DATE_FORMATS, in Spark's pattern language (single letters
@@ -82,36 +83,45 @@ PARQUET_SUFFIX = ".parquet"
 ROW_ID = "__row"  # file order, so a sample can be handed to the statistics in the order pandas would see it
 
 
-def spark_available() -> bool:
+def _installed() -> bool:
     """pyspark is installed and a Java runtime can be found (Spark runs on the JVM)."""
     has_java = shutil.which("java") is not None or bool(os.environ.get("JAVA_HOME"))
     return importlib.util.find_spec("pyspark") is not None and has_java
 
 
-def _check_windows_path() -> None:
+def _path_problem(spark_home: str | None) -> str | None:
     """Spark's Windows launcher cannot start from a folder with non-ASCII characters in its path."""
     if os.name != "nt":
-        return
-    import pyspark
+        return None
+    home = spark_home or os.environ.get("SPARK_HOME")
+    if not home:
+        import pyspark
 
-    home = os.environ.get("SPARK_HOME") or str(Path(pyspark.__file__).parent)
-    if not home.isascii():
-        raise LoadError(
-            "Spark cannot start from a path with non-ASCII characters on Windows. "
-            "Point SPARK_HOME to a link or copy of the pyspark folder with an ASCII path."
-        )
+        home = str(Path(pyspark.__file__).parent)
+    if home.isascii():
+        return None
+    return (
+        "The Spark engine needs pyspark on an ASCII path: it cannot start from a path with "
+        "non-ASCII characters on Windows. Point SPARK_HOME to a link or copy of the pyspark folder."
+    )
+
+
+def spark_available() -> bool:
+    """Spark is installed and can actually start here; otherwise "auto" falls back to pandas."""
+    return _installed() and _path_problem(get_settings().spark_home) is None
 
 
 def get_session(settings: Settings | None = None):
     """The shared local (or cluster) SparkSession; created on first use and reused after."""
     settings = settings or get_settings()
-    if not spark_available():
+    if not spark_available() and not (_installed() and _path_problem(get_settings().spark_home)):
         raise LoadError(
             "The Spark engine needs pyspark and a Java runtime (pip install -r requirements-spark.txt)"
         )
     if settings.spark_home:
         os.environ["SPARK_HOME"] = settings.spark_home
-    _check_windows_path()
+    if problem := _path_problem(settings.spark_home):
+        raise LoadError(problem)
     os.environ.setdefault("PYSPARK_PYTHON", sys.executable)
     from pyspark.sql import SparkSession
 
@@ -155,23 +165,13 @@ def _sniff(path: Path) -> tuple[str, str]:
         head = handle.read(SAMPLE_BYTES)
     if not head.strip():
         raise LoadError("File is empty")
+    if loader.is_utf16(head):
+        raise LoadError("The Spark engine cannot read UTF-16 files; choose the pandas engine")
     cut = head.rfind(b"\n")
     if cut > 0:  # do not end the sample in the middle of a multi-byte character
         head = head[: cut + 1]
     text, encoding = decode(head)
     return encoding, detect_delimiter(text)
-
-
-def _unique_names(names: list[str]) -> list[str]:
-    """Strip names and de-duplicate them the way pandas does ('x', 'x.1', 'x.2')."""
-    seen: dict[str, int] = {}
-    result = []
-    for raw in names:
-        name = raw.lstrip("﻿").strip()
-        count = seen.get(name, 0)
-        seen[name] = count + 1
-        result.append(name if count == 0 else f"{name}.{count}")
-    return result
 
 
 def _read(spark, path: Path):
@@ -200,7 +200,7 @@ def _read(spark, path: Path):
             first_line[i] if i < len(first_line) and first_line[i] is not None else f"Unnamed: {i}"
             for i in range(len(raw.columns))
         ]
-    names = _unique_names(header)
+    names = unique_names(header)
     if not names:
         raise LoadError("File has no data rows")
     internal = [f"c{i}" for i in range(len(names))]
@@ -218,7 +218,7 @@ def _read(spark, path: Path):
     return cleaned, internal, names, encoding, delimiter
 
 
-STAT_KEYS = ("nn", "num", "int", "bool", "date", "tf", "uniq", "comma", "dec")
+STAT_KEYS = ("nn", "num", "int", "bool", "date", "tf", "uniq", "lead", "dot", "comma", "dec", "thou", "group")
 
 
 def _first_pass(df, columns: list[str], delimiter: str) -> tuple[int, list[dict[str, Any]]]:
@@ -237,15 +237,43 @@ def _first_pass(df, columns: list[str], delimiter: str) -> tuple[int, list[dict[
             F.count(F.when(trimmed.rlike(DATE_LIKE), 1)).alias(f"date{i}"),
             F.count(F.when(col.isin(*PANDAS_BOOLEANS), 1)).alias(f"tf{i}"),
             F.countDistinct(col).alias(f"uniq{i}"),
+            F.count(F.when(trimmed.rlike(loader._LEADING_ZERO.pattern), 1)).alias(f"lead{i}"),
+            F.count(F.when(trimmed.rlike(loader._DOT_DECIMAL.pattern), 1)).alias(f"dot{i}"),
         ]
         if delimiter != ",":
             aggs += [
                 F.count(F.when(trimmed.contains(","), 1)).alias(f"comma{i}"),
-                F.count(F.when(trimmed.rlike(_DECIMAL_COMMA.pattern), 1)).alias(f"dec{i}"),
+                F.count(F.when(trimmed.rlike(loader._DECIMAL_COMMA.pattern), 1)).alias(f"dec{i}"),
+                F.count(F.when(trimmed.rlike(loader._THOUSANDS.pattern), 1)).alias(f"thou{i}"),
+                F.count(F.when(trimmed.rlike(loader._GROUPED_OR_INTEGER.pattern), 1)).alias(f"group{i}"),
             ]
     row = df.agg(*aggs).first().asDict()
     stats = [{key: row.get(f"{key}{i}", 0) for key in STAT_KEYS} for i in range(len(columns))]
+    _number_styles(stats, delimiter)
     return row["rows"], stats
+
+
+def _number_styles(stats: list[dict[str, Any]], delimiter: str) -> None:
+    """The loader's decision (see loader.number_style), taken from the counts."""
+    comma_file = delimiter != "," and any(s["comma"] and s["dec"] == s["nn"] for s in stats)
+    dot_file = any(s["dot"] for s in stats)
+    for s in stats:
+        nn = s["nn"]
+        s["style"] = "plain" if s["num"] == nn else None
+        if not nn:
+            continue
+        if s["lead"]:
+            s["style"] = None
+        elif delimiter != "," and s["comma"]:
+            s["style"] = "comma" if s["dec"] == nn else None
+        elif (
+            delimiter != ","
+            and s["thou"]
+            and s["group"] == nn
+            and (comma_file or (delimiter == ";" and not dot_file))
+        ):
+            s["style"] = "thousands"
+        s["assumed"] = s["style"] == "thousands" and not comma_file
 
 
 def _date_formats(df, columns: list[str], stats: list[dict[str, Any]]) -> None:
@@ -255,7 +283,7 @@ def _date_formats(df, columns: list[str], stats: list[dict[str, Any]]) -> None:
     candidates = [
         i
         for i, s in enumerate(stats)
-        if s["nn"] and s["num"] != s["nn"] and s["bool"] != s["nn"] and s["date"] == s["nn"]
+        if s["nn"] and s["style"] is None and s["bool"] != s["nn"] and s["date"] == s["nn"]
     ]
     if not candidates:
         return
@@ -264,21 +292,27 @@ def _date_formats(df, columns: list[str], stats: list[dict[str, Any]]) -> None:
         for i in candidates
         for k, fmt in enumerate(SPARK_DATE_FORMATS)
     ]
+    day, month = (SPARK_DATE_FORMATS.index(f) for f in ("d/M/yyyy", "M/d/yyyy"))
+    for i in candidates:  # where both readings work but give different dates
+        text = F.trim(F.col(columns[i]))
+        differs = F.try_to_timestamp(text, F.lit(SPARK_DATE_FORMATS[day])) != F.try_to_timestamp(
+            text, F.lit(SPARK_DATE_FORMATS[month])
+        )
+        aggs.append(F.count(F.when(differs, 1)).alias(f"d{i}"))
     row = df.agg(*aggs).first().asDict()
     for i in candidates:
-        for k in range(len(SPARK_DATE_FORMATS)):
-            if row[f"f{i}_{k}"] / stats[i]["nn"] >= 0.9:
-                stats[i]["date_format"] = k
-                break
+        counts = [row[f"f{i}_{k}"] for k in range(len(SPARK_DATE_FORMATS))]
+        best = counts.index(max(counts))  # the first of the best, as in pandas
+        if counts[best] / stats[i]["nn"] >= shared.MIN_DATE_SHARE:
+            stats[i]["date_format"] = best
+            stats[i]["ambiguous"] = best == day and counts[month] == counts[day] and row[f"d{i}"] > 0
 
 
 def _kind(s: dict[str, Any]) -> str:
     """The same decision order as profile.infer_kind, from the counts of the first scan."""
     nn = s["nn"]
-    if nn == 0 or s["num"] == nn:
-        return "numeric"
-    if s["comma"] and s["dec"] == nn:
-        return "numeric"  # '1.234,56' style numbers, like the pandas loader's decimal-comma coercion
+    if nn == 0 or s["style"] is not None:
+        return "numeric"  # including '1.234,56' and '1.500' style numbers, like the pandas loader
     if s["bool"] == nn and s["uniq"] <= 2:
         return "boolean"
     if "date_format" in s:
@@ -296,7 +330,7 @@ def _typed(columns: list[str], stats: list[dict[str, Any]], kinds: list[str]):
     for c, s, kind in zip(columns, stats, kinds, strict=True):
         text = F.trim(F.col(c))
         if kind == "numeric":
-            if s["num"] != s["nn"] and s["comma"]:
+            if s["style"] in ("comma", "thousands"):
                 text = F.regexp_replace(F.regexp_replace(text, r"\.", ""), ",", ".")
             exprs.append(text.try_cast("double").alias(c))
         elif kind == "datetime":
@@ -304,6 +338,21 @@ def _typed(columns: list[str], stats: list[dict[str, Any]], kinds: list[str]):
         else:
             exprs.append(F.col(c))
     return exprs
+
+
+def _drop_infinities(typed, names: list[str]) -> tuple[Any, dict[str, int]]:
+    """Null out +/-inf in the numeric columns and say how many there were."""
+    from pyspark.sql import functions as F
+
+    if not names:
+        return typed, {}
+    infinite = {c: F.col(c).isin(float("inf"), float("-inf")) for c in names}
+    row = typed.agg(*[F.count(F.when(cond, 1)).alias(c) for c, cond in infinite.items()]).first().asDict()
+    found = {c: n for c, n in row.items() if n}
+    cleaned = typed.select(
+        *[F.when(~infinite[c], F.col(c)).alias(c) if c in found else F.col(c) for c in typed.columns]
+    )
+    return cleaned, found
 
 
 def _numeric_stats(typed, names: list[str], rows: int) -> dict[str, dict[str, Any]]:
@@ -478,6 +527,15 @@ def _datetime_stats(typed, names: list[str]) -> dict[str, dict[str, Any]]:
             .orderBy("label")
             .collect()
         )
+        counted = {t["label"]: int(t["count"]) for t in timeline}
+        import pandas as pd
+
+        first = pd.Period(row[f"min_{c}"][:10], freq=freq)
+        last = pd.Period(row[f"max_{c}"][:10], freq=freq)
+        labels = list(counted)
+        if (last - first).n < shared.MAX_TIMELINE_PERIODS:
+            pattern = "%Y-%m" if freq == "M" else "%Y-%m-%d"
+            labels = [p.strftime(pattern) for p in pd.period_range(first, last, freq=freq)]
         result[c] = {
             "n": n,
             "unique": row[f"u_{c}"],
@@ -486,8 +544,8 @@ def _datetime_stats(typed, names: list[str]) -> dict[str, dict[str, Any]]:
             "span_days": int(span_days),
             "timeline": {
                 "freq": freq,
-                "labels": [t["label"] for t in timeline],
-                "counts": [int(t["count"]) for t in timeline],
+                "labels": labels,
+                "counts": [counted.get(label, 0) for label in labels],
             },
         }
     return result
@@ -569,7 +627,8 @@ def _advanced(
     for i, c in enumerate(columns):
         raw[display[c]] = series([r[f"r{i}"] for r in records])
         if kinds[i] in ("numeric", "categorical", "boolean", "text"):
-            frame[display[c]] = series([r[f"t{i}"] for r in records], numeric=kinds[i] == "numeric")
+            values = series([r[f"t{i}"] for r in records], numeric=kinds[i] == "numeric")
+            frame[display[c]] = values.replace([np.inf, -np.inf], np.nan) if kinds[i] == "numeric" else values
     validity = {
         display[c]: (datetimes[c]["n"] / s["nn"] if kind == "datetime" else 1.0)
         for c, s, kind in zip(columns, stats, kinds, strict=True)
@@ -599,7 +658,8 @@ def _columns(
                 for k, v in numeric[c].items()
                 if k != "n"
             }
-            dtype = "int64" if s["int"] == s["nn"] and s["nn"] else "float64"
+            whole = s["style"] == "thousands" or s["int"] == s["nn"]  # "1.500" is a whole number
+            dtype = "int64" if whole and s["nn"] else "float64"
         elif kind == "datetime":
             d = datetimes[c]
             # values that no date format parsed count as missing, as in pandas
@@ -641,6 +701,7 @@ def build_profile_spark(path: Path, settings: Settings | None = None) -> dict[st
         typed = cleaned.select(*_typed(columns, stats, kinds))
 
         by_kind = {k: [c for c, kind in zip(columns, kinds, strict=True) if kind == k] for k in set(kinds)}
+        typed, infinite = _drop_infinities(typed, by_kind.get("numeric", []))
         numeric = _numeric_stats(typed, by_kind.get("numeric", []), rows)
         _outliers_and_histograms(typed, numeric)
         non_null = {c: s["nn"] for c, s in zip(columns, stats, strict=True)}
@@ -655,6 +716,12 @@ def build_profile_spark(path: Path, settings: Settings | None = None) -> dict[st
         profile_columns = _columns(
             columns, display, stats, kinds, numeric, categorical, datetimes, texts, rows
         )
+        for c, column in zip(columns, profile_columns, strict=True):
+            if c in infinite:
+                column["infinite"] = infinite[c]
+        for s, column in zip(stats, profile_columns, strict=True):
+            if s.get("ambiguous"):
+                column["ambiguous_dates"] = True
         advanced_stats = _advanced(
             cleaned, columns, display, stats, kinds, profile_columns, datetimes, rows, settings.stats_max_rows
         )
@@ -664,6 +731,15 @@ def build_profile_spark(path: Path, settings: Settings | None = None) -> dict[st
     missing_cells = sum(c["missing"] for c in profile_columns)
     missing_pct = shared._pct(missing_cells, rows * len(profile_columns))
     warnings = shared._warnings(profile_columns, correlations, duplicates, rows)
+    warnings += [
+        {
+            "type": "parsing",
+            "columns": [name],
+            "message": f"'{name}': dots were read as thousands separators",
+        }
+        for name, s in zip(names, stats, strict=True)
+        if s.get("assumed")
+    ]
     kind_counts: dict[str, int] = {}
     for c in profile_columns:
         kind_counts[c["kind"]] = kind_counts.get(c["kind"], 0) + 1

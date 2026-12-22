@@ -8,7 +8,11 @@ data:
   MAX_UPLOAD_MB: "10"
   MAX_ROWS: "200000"
   RETENTION_DAYS: "7"
-  STUCK_AFTER_MINUTES: "15"     # cleanup fails jobs older than this that never finished
+  STUCK_AFTER_MINUTES: "15"     # cleanup fails jobs that have been running longer than this
+  STUCK_QUEUED_MINUTES: "120"   # ...or waiting in the queue longer than this
+  # Set to the ingress controller's pod network (for example 10.0.0.0/8) so client addresses and
+  # https are recognised; otherwise everybody shares the proxy's sign-in throttle.
+  # FORWARDED_ALLOW_IPS: "10.0.0.0/8"
   OPT_TIME_LIMIT_SECONDS: "10"  # upper bound for one solver run
   JOB_VISIBILITY_SECONDS: "120" # an unfinished job returns to the queue after this long
   MAX_JOB_ATTEMPTS: "3"         # then it goes to the dead-letter list and is marked failed

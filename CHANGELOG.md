@@ -3,6 +3,34 @@
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/) (0.x: the API may still change between minors).
 
+## [Unreleased]
+
+### Fixed
+- CSV files that were read wrongly or crashed the profiler: Turkish thousands separators, trailing
+  delimiters shifting columns, day/month mix-ups, headers that collide after trimming, infinite
+  values, UTF-16 files, very small numbers, and leading zeros.
+- Solvers: zero capacity, assignment values above one billion, unexplained integer infeasibility,
+  "idle capacity" advice on a bottleneck, and memory use of large transport problems.
+  "Change inputs" restores a run without adding columns, and an empty capacity box is rejected.
+- Spark is only offered where it can start; `auto` falls back to pandas otherwise.
+- Queue: long jobs are no longer run twice, a job cannot be lost between taking and timing it, a
+  broken entry no longer stops the worker, a Redis outage is reported as `503`, and interrupted
+  jobs in inline mode can be run again.
+- Statistics: format consistency of names, Turkish spelling variants, sensitivity of columns centred
+  on zero, empty months in timelines, capacity window and zero costs, pages that stopped updating
+  after one failed request.
+
+### Security
+- Sign-in throttling per account and address; same timing for every failed sign-in.
+- Signing out and changing a password end sessions (migration `0009`); a password change also
+  revokes the API token.
+- Oversized uploads are refused while they arrive.
+
+### Changed
+- In accounts mode, server files are for administrators unless `SERVER_FILES_FOR_MEMBERS=true`.
+- Docker Compose now runs housekeeping every 15 minutes: datasets older than `RETENTION_DAYS`
+  (7 by default) are deleted. Set it to 0 to keep them.
+
 ## [0.8.0] - 2026-11-12
 
 People's data kept apart, Spark on a cluster, statistics in plain words, and three named

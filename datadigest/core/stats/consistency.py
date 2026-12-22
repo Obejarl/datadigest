@@ -13,18 +13,33 @@ from datadigest.core.stats._common import ALPHA_LABELS, MAX_NUMERIC, MIN_N, _try
 
 
 def _pattern(value: str) -> str:
-    """The 'shape' of a string: digits become 9, letters a/A, runs are kept so 2024-01-05 is 9999-99-99."""
-    return re.sub(r"[A-ZÇĞİÖŞÜ]", "A", re.sub(r"[a-zçğıöşü]", "a", re.sub(r"\d", "9", value)))
+    """The 'shape' of a string: digits become 9, a word of any length becomes one token.
+
+    So 2024-01-05 is 9999-99-99, while 'Izmir', 'Ankara' and 'New York' are all 'Aa'.
+    """
+    shape = re.sub(r"\d", "9", value)
+    shape = re.sub(r"[A-ZÇĞİÖŞÜ][a-zçğıöşü]+", "Aa", shape)
+    shape = re.sub(r"(?<![A-Z])[a-zçğıöşü]+", "a", shape)
+    shape = re.sub(r"[A-ZÇĞİÖŞÜ]{2,}", "AA", shape)
+    return re.sub(r"(Aa|AA|A|a)( (Aa|AA|A|a))+", r"\1", shape)
 
 
-def _normalized(value: str) -> str:
-    return re.sub(r"\s+", " ", value.strip()).casefold()
+def _keys(value: str) -> tuple[str, str]:
+    """Two case-insensitive forms of a label: the usual one and the Turkish one (I→ı, İ→i)."""
+    text = re.sub(r"\s+", " ", value.strip())
+    usual = text.replace("İ", "i").casefold()
+    turkish = text.replace("İ", "i").replace("I", "ı").casefold()
+    return usual, turkish
+
+
+def _is_free_text(strings: pd.Series) -> bool:
+    return bool(strings.str.strip().str.count(" ").mean() >= 2)
 
 
 def _format_consistency(values: pd.Series) -> dict[str, Any] | None:
     strings = values.dropna().astype(str)
-    if len(strings) < MIN_N:
-        return None
+    if len(strings) < MIN_N or _is_free_text(strings):
+        return None  # comments and descriptions have no "format" to be consistent with
     patterns = strings.map(_pattern).value_counts()
     return {
         "share": _num(float(patterns.iloc[0]) / len(strings)),
@@ -36,10 +51,19 @@ def _format_consistency(values: pd.Series) -> dict[str, Any] | None:
 def _label_variants(values: pd.Series) -> dict[str, Any]:
     """Different spellings of what is probably the same label (case, spaces)."""
     strings = values.dropna().astype(str)
-    groups: dict[str, set[str]] = {}
+    # Labels that agree in either form belong together.
+    group_of: dict[str, set[str]] = {}
     for v in strings.unique()[:5_000]:
-        groups.setdefault(_normalized(v), set()).add(v)
-    clashes = [sorted(v) for v in groups.values() if len(v) > 1]
+        usual, turkish = _keys(v)
+        keys = (f"u:{usual}", f"t:{turkish}")
+        merged = {v}.union(*(group_of.get(k, set()) for k in keys))
+        for member in merged - {v}:
+            for k in (f"u:{_keys(member)[0]}", f"t:{_keys(member)[1]}"):
+                group_of[k] = merged
+        for k in keys:
+            group_of[k] = merged
+    groups = {id(g): g for g in group_of.values()}
+    clashes = sorted(sorted(v) for v in groups.values() if len(v) > 1)
     return {"groups": len(clashes), "examples": [" / ".join(repr(x) for x in c[:3]) for c in clashes[:3]]}
 
 

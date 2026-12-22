@@ -19,7 +19,7 @@ from datadigest.core.profile import build_profile
 
 pytest.importorskip("pyspark")
 if not spark_profile.spark_available():
-    pytest.skip("no Java runtime found", allow_module_level=True)
+    pytest.skip("Spark cannot run here (no Java, or a non-ASCII pyspark path)", allow_module_level=True)
 
 pytestmark = pytest.mark.spark
 
@@ -240,3 +240,17 @@ def test_big_files_hand_a_sample_to_the_statistics(tmp_path, settings):
     assert adv["sample"]["sampled"] is True and adv["sample"]["of"] == 3000
     assert 0 < adv["sample"]["rows"] <= 1000
     assert adv["distributions"][0]["name"] == "x"
+
+
+def test_awkward_numbers_dates_and_infinities_match_pandas(tmp_path, settings):
+    rows = "".join(
+        f"{m:02d};{m}.500;{'inf' if m == 3 else m};{m:02d}/01/2025;{m},5\n" for m in range(1, 13) if m != 6
+    )
+    path = tmp_path / "awkward.csv"
+    path.write_text("code;total;ratio;day;price\n" + rows, encoding="utf-8")
+    spark = spark_profile.build_profile_spark(path, settings)
+    pandas = build_profile(load_csv(path.read_bytes()))
+    for mine, theirs in zip(spark["columns"], pandas["columns"], strict=True):
+        for key in ("name", "kind", "min", "max", "missing", "infinite", "ambiguous_dates", "timeline"):
+            assert mine.get(key) == theirs.get(key), (mine["name"], key)
+    assert {w["type"] for w in spark["warnings"]} == {w["type"] for w in pandas["warnings"]}
